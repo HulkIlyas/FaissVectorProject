@@ -1,165 +1,137 @@
-import React, { useState, useRef } from 'react';
-import { SafeAreaView, Text, StyleSheet, Button, View, Alert, ActivityIndicator, Image } from 'react-native';
-import { WebView } from 'react-native-webview';
-import { addVectorToIndex, searchNearestVector, clearFaissIndex } from './src/native/Faiss';
+import React, {useState, useRef, useEffect} from 'react';
+import {
+  SafeAreaView, Text, StyleSheet, Button, View, TextInput,
+} from 'react-native';
+import {WebView} from 'react-native-webview';
+import {Camera, useCameraDevice, useCameraPermission} from 'react-native-vision-camera';
+import {addVectorToIndex, searchNearestVector, clearFaissIndex} from './src/native/Faiss';
 
 export default function App() {
-  const [status, setStatus] = useState<string>('FAISS Visual Engine Ready');
-  const [loading, setLoading] = useState<boolean>(false);
-  const [matchUri, setMatchUri] = useState<string | null>(null);
-  const webViewRef = useRef<WebView>(null);
-  const resolverRef = useRef<((value: number[]) => void) | null>(null);
+  const [status, setStatus] = useState('Train your object: 0/50 samples');
+  const [objectName, setObjectName] = useState('My Object');
+  const [sampleCount, setSampleCount] = useState(0);
+  const [isScanning, setIsScanning] = useState(false);
+  const [detection, setDetection] = useState<{box: {x: number, y: number, w: number, h: number}, conf: number} | null>(null);
 
-  const catalogUrls = Array.from(Array(100).keys()).map(f => {
-    return `https://picsum.photos/id/${f + 1}/200/200`;
-  });
+  const webViewRef = useRef<any>(null);
+  const cameraRef = useRef<any>(null);
+  const scanIntervalRef = useRef<any>(null);
+  
+  const device = useCameraDevice('back');
+  const {hasPermission, requestPermission} = useCameraPermission();
 
-  // Query image: let's test with Index 99 (ID 100) to see if it visually matches!
-  const queryUrl = 'https://picsum.photos/id/1025/200/200';
+  useEffect(() => {
+    (async () => {
+      const status = await requestPermission();
+      if (!status) Alert.alert("Permission required for camera");
+    })();
+  }, []);
 
-  // Invisible HTML5 Worker to extract actual visual pixels from the image URL
   const getHtmlWorker = () => `
     <!DOCTYPE html>
-    <html>
-    <body>
-      <script>
-        function extractPixels(url) {
-          const img = new Image();
-          img.crossOrigin = "Anonymous";
-          img.onload = function() {
-            const canvas = document.createElement('canvas');
-            canvas.width = 10;
-            canvas.height = 10;
-            const ctx = canvas.getContext('2d');
-            ctx.drawImage(img, 0, 0, 10, 10);
-            
-            // Get raw RGBA values (400 elements total)
-            const imgData = ctx.getImageData(0, 0, 10, 10).data;
-            const rgbVector = [];
-            
-            // Convert to a 300-dimension normalized float array (RGB)
-            for (let i = 0; i < imgData.length; i += 4) {
-              rgbVector.push(imgData[i] / 255.0);     // R
-              rgbVector.push(imgData[i+1] / 255.0);   // G
-              rgbVector.push(imgData[i+2] / 255.0);   // B
-            }
-            window.ReactNativeWebView.postMessage(JSON.stringify(rgbVector));
-          };
-          img.onerror = function() {
-            window.ReactNativeWebView.postMessage(JSON.stringify([]));
-          };
-          img.src = url;
-        }
-      </script>
-    </body>
-    </html>
+    <html><body><script>
+      function getV(ctx, x, y, w, h) {
+        const t = document.createElement('canvas'); t.width=10; t.height=10;
+        const c = t.getContext('2d');
+        c.drawImage(ctx.canvas, x, y, w, h, 0, 0, 10, 10);
+        const d = c.getImageData(0,0,10,10).data;
+        const v = []; for(let i=0; i<d.length; i+=4) v.push(d[i]/255, d[i+1]/255, d[i+2]/255);
+        return v;
+      }
+      async function process(src, mode) {
+        const img = new Image(); img.onload = () => {
+          const c = document.createElement('canvas'); c.width=300; c.height=400;
+          const x = c.getContext('2d'); x.drawImage(img, 0,0,300,400);
+          if (mode === "INDEX") {
+            window.ReactNativeWebView.postMessage(JSON.stringify({mode:"INDEX", data:getV(x, 90, 140, 120, 120)}));
+          } else {
+            const wins = [];
+            for(let y=0; y<=280; y+=40) for(let z=0; z<=180; z+=40) 
+              wins.push({v: getV(x,z,y,120,120), b:{x:z, y, w:120, h:120}});
+            window.ReactNativeWebView.postMessage(JSON.stringify({mode:"SCAN", data:wins}));
+          }
+        }; img.src = src;
+      }
+    </script></html>
   `;
 
-  const requestPixelVector = (url: string): Promise<number[]> => {
-    return new Promise((resolve) => {
-      resolverRef.current = resolve;
-      webViewRef.current?.injectJavaScript(`extractPixels("${url}");`);
-    });
-  };
-
-  const handleWebViewMessage = (event: any) => {
-    try {
-      const vector = JSON.parse(event.nativeEvent.data);
-      if (resolverRef.current) {
-        resolverRef.current(vector.length === 300 ? vector : new Array(300).fill(0));
+  const handleMessage = async (e: any) => {
+    const msg = JSON.parse(e.nativeEvent.data);
+    if (msg.mode === "INDEX") {
+      await addVectorToIndex(msg.data);
+      setSampleCount(c => c + 1);
+      setStatus(`Training: ${sampleCount + 1}/50 samples collected.`);
+    } else {
+      let best = { conf: 0, b: null };
+      for (let item of msg.data) {
+        const {distance} = await searchNearestVector(item.v);
+        const conf = Math.max(0, (1 - distance / 15) * 100);
+        if (conf > 75 && conf > best.conf) best = { conf, b: item.b };
       }
-    } catch {
-      if (resolverRef.current) resolverRef.current(new Array(300).fill(0));
+      setDetection(best.b ? {box: best.b, conf: best.conf} : null);
     }
   };
 
-  const indexCatalogImages = async () => {
-    try {
-      setLoading(true);
-      await clearFaissIndex();
-
-      for (let i = 0; i < catalogUrls.length; i++) {
-        setStatus(`Analyzing physical colors: Image ${i + 1}/100...`);
-        const pixelVector = await requestPixelVector(catalogUrls[i]);
-        await addVectorToIndex(pixelVector);
-      }
-
-      setStatus('Success! 100 true visual pixel maps indexed.');
-      setLoading(false);
-    } catch (error: any) {
-      Alert.alert('Indexing Error', error.message);
-      setLoading(false);
-    }
-  };
-
-  const handleImageSearch = async () => {
-    try {
-      setLoading(true);
-      setStatus('Analyzing query image color profiles...');
-
-      const queryPixelVector = await requestPixelVector(queryUrl);
-      const { index, distance } = await searchNearestVector(queryPixelVector);
-
-      // Scale L2 distance for true physical image matrices
-      const maxExpectedDistance = 15.0; 
-      let accuracyPercentage = (1 - (distance / maxExpectedDistance)) * 100;
-      accuracyPercentage = Math.max(0, Math.min(100, accuracyPercentage));
-
-      if (index >= 0 && index < catalogUrls.length) {
-        setMatchUri(catalogUrls[index]);
-        setStatus(`Match Index: ${index} | Visual Accuracy: ${accuracyPercentage.toFixed(2)}%`);
-      } else {
-        setStatus(`No match found inside index bounds.`);
-      }
-      setLoading(false);
-    } catch (error: any) {
-      Alert.alert('Search Error', error.message);
-      setLoading(false);
-    }
+  const capture = async (mode: "INDEX" | "SCAN") => {
+    if (!cameraRef.current) return;
+    const photo = await cameraRef.current.takePhoto();
+    const resp = await fetch('file://' + photo.path);
+    const blob = await resp.blob();
+    const reader = new FileReader();
+    reader.onloadend = () => webViewRef.current.injectJavaScript(`process("${reader.result}", "${mode}")`);
+    reader.readAsDataURL(blob);
   };
 
   return (
-    <SafeAreaView style={styles.container}>
-      <View style={styles.box}>
-        <Text style={styles.title}>FAISS True Visual Match</Text>
-        <Text style={styles.status}>Status: {status}</Text>
-        
-        {loading && <ActivityIndicator size="large" color="#0000ff" style={{ marginBottom: 20 }} />}
-        
-        <View style={styles.buttonContainer}>
-          <Button title="1. Index 100 Color Profiles" onPress={indexCatalogImages} disabled={loading} />
-          <View style={{ marginVertical: 6 }} />
-          <Button title="2. Match Query Pixels" onPress={handleImageSearch} disabled={loading} />
+    <View style={styles.container}>
+      {device && (
+        <Camera 
+          ref={cameraRef} 
+          style={StyleSheet.absoluteFill} 
+          device={device} 
+          isActive={true} 
+          photo={true} 
+        />
+      )}
+      
+      {/* Absolute bounding box overlay */}
+      {detection && (
+        <View style={[styles.rect, {
+          left: (detection.box.x / 300) * 100 + '%',
+          top: (detection.box.y / 400) * 100 + '%',
+          width: '40%',
+          height: '30%'
+        }]} />
+      )}
+      
+      <View style={styles.controls}>
+        <Text style={styles.status}>{status}</Text>
+        <TextInput style={styles.input} value={objectName} onChangeText={setObjectName} />
+        <View style={styles.buttonRow}>
+          <Button title="Train" onPress={() => capture("INDEX")} />
+          <Button title={isScanning ? "Stop" : "Scan"} onPress={() => isScanning ? (clearInterval(scanIntervalRef.current), setIsScanning(false)) : (setIsScanning(true), scanIntervalRef.current = setInterval(() => capture("SCAN"), 600))} />
+          <Button title="Reset" color="red" onPress={async () => { await clearFaissIndex(); setSampleCount(0); setStatus("Index cleared."); }} />
         </View>
-
-        {matchUri && (
-          <View style={styles.previewContainer}>
-            <Text style={styles.previewTitle}>Closest Visual Match:</Text>
-            <Image source={{ uri: matchUri }} style={styles.imagePreview} />
-          </View>
-        )}
       </View>
 
-      {/* Invisible HTML5 execution environment */}
-      <View style={{ width: 0, height: 0, opacity: 0 }}>
-        <WebView
-          ref={webViewRef}
-          source={{ html: getHtmlWorker() }}
-          onMessage={handleWebViewMessage}
-          javaScriptEnabled={true}
+      {/* Hidden worker: height/width 0 and zIndex -1 ensures it never overlaps the camera */}
+      <View style={{height: 0, width: 0, zIndex: -1}}>
+        <WebView 
+          ref={webViewRef} 
+          source={{html: getHtmlWorker()}} 
+          onMessage={handleMessage} 
+          javaScriptEnabled={true} 
         />
       </View>
-    </SafeAreaView>
+    </View>
   );
 }
 
 const styles = StyleSheet.create({
-  container: { flex: 1, justifyContent: 'center', backgroundColor: '#F9FAFB' },
-  box: { padding: 20, alignItems: 'center' },
-  title: { fontSize: 18, fontWeight: 'bold', marginBottom: 10, color: '#111' },
-  status: { fontSize: 14, color: '#4B5563', marginBottom: 30, textAlign: 'center' },
-  buttonContainer: { width: '100%', paddingHorizontal: 20 },
-  previewContainer: { marginTop: 30, alignItems: 'center' },
-  previewTitle: { fontSize: 15, fontWeight: '600', marginBottom: 10, color: '#374151' },
-  imagePreview: { width: 150, height: 150, borderRadius: 8, backgroundColor: '#E5E7EB' },
+  container: {flex: 1, backgroundColor: '#000'},
+  controls: {position: 'absolute', bottom: 0, width: '100%', padding: 20, backgroundColor: 'rgba(0,0,0,0.8)'},
+  buttonRow: {flexDirection: 'row', justifyContent: 'space-between'},
+  status: {color: '#fff', textAlign: 'center', marginBottom: 10},
+  input: {backgroundColor: '#fff', padding: 8, borderRadius: 5, marginBottom: 10},
+  rect: {position: 'absolute', borderWidth: 3, borderColor: '#0f0'}
 });
