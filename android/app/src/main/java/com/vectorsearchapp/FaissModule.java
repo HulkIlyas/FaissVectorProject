@@ -11,7 +11,7 @@ public class FaissModule extends ReactContextBaseJavaModule {
     static {
         System.loadLibrary("native-faiss");
     }
-
+    private native String searchNearestWithDistance(float[] query);
     public FaissModule(ReactApplicationContext reactContext) {
         super(reactContext);
     }
@@ -21,27 +21,59 @@ public class FaissModule extends ReactContextBaseJavaModule {
         return "FaissModule";
     }
 
-    // Native binding methods
-    public native void addVector(float[] vector);
-    public native int searchNearest(float[] query);
+    // Explicit native C++ declaration links
+    private native void addVector(float[] vector);
+    private native int searchNearest(float[] query);
+    private native void clearIndex();
 
     @ReactMethod
-    public void populateVector(ReadableArray array, Promise promise) {
-        float[] vector = new float[array.size()];
-        for (int i = 0; i < array.size(); i++) {
-            vector[i] = (float) array.getDouble(i);
+    public void addVectorToIndex(ReadableArray array, Promise promise) {
+        try {
+            float[] vector = new float[array.size()];
+            for (int i = 0; i < array.size(); i++) {
+                vector[i] = (float) array.getDouble(i);
+            }
+            addVector(vector);
+            promise.resolve(null);
+        } catch (Exception e) {
+            promise.reject("ADD_ERROR", e.getMessage());
         }
-        addVector(vector);
-        promise.resolve(true);
     }
 
     @ReactMethod
-    public void queryVector(ReadableArray array, Promise promise) {
-        float[] query = new float[array.size()];
-        for (int i = 0; i < array.size(); i++) {
-            query[i] = (float) array.getDouble(i);
+    public void searchNearestVector(ReadableArray array, Promise promise) {
+        try {
+            float[] query = new float[array.size()];
+            for (int i = 0; i < array.size(); i++) {
+                query[i] = (float) array.getDouble(i);
+            }
+            int index = searchNearest(query);
+            promise.resolve(index);
+        } catch (Exception e) {
+            promise.reject("SEARCH_ERROR", e.getMessage());
         }
-        int index = searchNearest(query);
-        promise.resolve(index);
+    }
+
+    @ReactMethod
+    public void clearFaissIndex(Promise promise) {
+        try {
+            clearIndex();
+            promise.resolve(true);
+        } catch (Exception e) {
+            promise.reject("CLEAR_ERROR", e.getMessage());
+        }
+    }
+    @ReactMethod
+    public void searchWithDistance(ReadableArray array, Promise promise) {
+        try {
+            float[] query = new float[array.size()];
+            for (int i = 0; i < array.size(); i++) {
+                query[i] = (float) array.getDouble(i);
+            }
+            String result = searchNearestWithDistance(query);
+            promise.resolve(result); // Returns "index,distance"
+        } catch (Exception e) {
+            promise.reject("SEARCH_ERROR", e.getMessage());
+        }
     }
 }
